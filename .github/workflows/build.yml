@@ -1,9 +1,12 @@
-name: Build APK
+name: Build HexKey APK
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, master]
-  workflow_dispatch:
+    paths:
+      - '*.zip'
+      - '.github/workflows/build-hexkey.yml'
 
 permissions:
   contents: write
@@ -14,60 +17,94 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unzip project
+      - name: Read project from the zip file
         run: |
-          ls *.zip || { echo "فایل zip پروژه تو مخزن نیست"; exit 1; }
-          mkdir -p src
-          for z in *.zip; do unzip -q -o "$z" -d src; done
-          P=$(dirname "$(find src -name pubspec.yaml | head -1)")
-          echo "PROJECT_DIR=$P" >> "$GITHUB_ENV"
+          ZIP=$(ls -t *.zip 2>/dev/null | head -n1)
+          if [ -z "$ZIP" ]; then
+            echo "::error::No .zip file found in the repository root. Upload the HexKey project zip next to .github"
+            exit 1
+          fi
+          echo "Using $ZIP"
+          rm -rf _src && mkdir _src
+          unzip -q "$ZIP" -d _src
+          PKG=$(find _src -maxdepth 3 -name package.json -not -path '*/node_modules/*' | head -n1)
+          if [ -z "$PKG" ]; then
+            echo "::error::package.json not found inside $ZIP"
+            exit 1
+          fi
+          echo "PROJECT_DIR=$(dirname "$PKG")" >> "$GITHUB_ENV"
+          find "$(dirname "$PKG")" -type f -not -path '*/node_modules/*' | head -50
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: 17
 
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-
-      - name: Create Android scaffold
-        run: flutter create --platforms=android --org ir.dishprices --project-name dish_prices app_build
-
-      - name: Copy app files
+      - name: Install dependencies and run tests
         run: |
-          rm -rf app_build/test app_build/lib app_build/analysis_options.yaml
-          cp -r "$PROJECT_DIR/lib" app_build/lib
-          cp -r "$PROJECT_DIR/assets" app_build/assets
-          cp "$PROJECT_DIR/pubspec.yaml" app_build/pubspec.yaml
+          cd "$PROJECT_DIR"
+          npm install --no-audit --no-fund
+          npm test
 
-      - name: Get packages
-        working-directory: app_build
-        run: flutter pub get
+      - name: Build web app
+        run: |
+          cd "$PROJECT_DIR"
+          npm run build
 
-      - name: Launcher icon
-        working-directory: app_build
-        continue-on-error: true
-        run: dart run flutter_launcher_icons
+      - name: Create Android project
+        run: |
+          cd "$PROJECT_DIR"
+          npx cap add android
+          npx cap sync android
 
-      - name: App name
-        run: sed -i 's/android:label="[^"]*"/android:label="قیمت ظروف"/' app_build/android/app/src/main/AndroidManifest.xml
+      - name: App icon, manifest hardening
+        run: |
+          cd "$PROJECT_DIR"
+          command -v convert >/dev/null || sudo apt-get install -y imagemagick
+          RES=android/app/src/main/res
+          rm -f "$RES"/mipmap-anydpi-v26/ic_launcher.xml "$RES"/mipmap-anydpi-v26/ic_launcher_round.xml
+          for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            n=${d%%:*}; px=${d##*:}; c=$((px/2))
+            mkdir -p "$RES/mipmap-$n"
+            convert public/logo.png -resize ${px}x${px} "$RES/mipmap-$n/ic_launcher.png"
+            convert public/logo.png -resize ${px}x${px} \( -size ${px}x${px} xc:none -fill white -draw "circle $c,$c $c,0" \) -compose DstIn -composite "$RES/mipmap-$n/ic_launcher_round.png"
+          done
+          MF=android/app/src/main/AndroidManifest.xml
+          sed -i 's/android:allowBackup="true"/android:allowBackup="false"/' "$MF"
+          sed -i 's/<activity/<activity android:screenOrientation="portrait"/' "$MF"
+          grep -n "allowBackup\|screenOrientation" "$MF"
 
       - name: Build release APK
-        working-directory: app_build
-        run: flutter build apk --release
+        run: |
+          cd "$PROJECT_DIR/android"
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
 
-      - name: Rename APK
-        run: cp app_build/build/app/outputs/flutter-apk/app-release.apk dish-prices.apk
+      - name: Align and sign APK
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n1)
+          cd "$PROJECT_DIR"
+          UNSIGNED=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$BT/zipalign" -f -p 4 "$UNSIGNED" aligned.apk
+          "$BT/apksigner" sign --ks signing/hexkey.p12 --ks-type PKCS12 --ks-key-alias hexkey \
+            --ks-pass pass:hexkey-sign-2026 --key-pass pass:hexkey-sign-2026 --out HexKey.apk aligned.apk
+          "$BT/apksigner" verify --print-certs HexKey.apk
+          ls -lh HexKey.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dish-prices-apk
-          path: dish-prices.apk
+          name: HexKey-APK
+          path: ${{ env.PROJECT_DIR }}/HexKey.apk
 
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ github.run_number }}
-          name: نسخه ${{ github.run_number }}
-          files: dish-prices.apk
+      - name: Publish release (direct APK download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "hexkey-build-${{ github.run_number }}" "$PROJECT_DIR/HexKey.apk" \
+            --title "HexKey build ${{ github.run_number }}" \
+            --notes "Signed APK. Every build uses the same signing key, so you can install it over the previous version without losing your vault."
